@@ -33,4 +33,6 @@ export interface DashboardSnapshot {
   enabledWorkspacePaths?: string[]
   /** Stable Session ids selected through the DSH sidebar. */
   enabledSessionIds?: string[]
+  /** Floating-window opacity configured on the plugin row (0.2–1). */
+  opacity?: number
 }

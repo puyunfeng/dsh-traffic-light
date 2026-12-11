@@ -2,7 +2,7 @@ import { watch, type FSWatcher } from 'node:fs'
 import { appendFile, mkdir } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SettingsNamespace } from '@deepseek-ai/dsh-settings'
@@ -40,21 +40,33 @@ export interface Config {
   stateFile: string
   settingsFile: string
   desktopExecutable: string
+  /** Live value: settings edits apply without remounting the plugin. */
+  opacity: Volatile<number>
 }
 
-export const Config: Schema<Config> = Schema.object({
+// Deliberately un-annotated: schemastery types a volatile field as
+// `Volatile<T>` on output, while the interface above names that runtime shape.
+export const Config = Schema.object({
   basePath: Schema.string().default('/dsh-traffic-light'),
   completedHoldMs: Schema.number().min(0).max(86_400_000).default(90_000),
   stateFile: Schema.string().default(''),
   settingsFile: Schema.string().default(''),
   desktopExecutable: Schema.string().default(''),
+  opacity: Schema.number().min(0.2).max(1).volatile().default(1)
+    .description('Opacity of the floating traffic light (0.2–1).'),
 })
 
 export function apply(ctx: Context, config: Config): void {
   assertBasePath(config.basePath)
 
   let localePreference: DshLocale | undefined
+  /** Read-only settings projection kept for the diagnostics endpoint. */
+  let describeSettings: (() => unknown) | undefined
   ctx.inject(['settings'], settingsCtx => {
+    describeSettings = () => settingsCtx.settings.describe().map(descriptor => ({
+      ns: String(descriptor.ns),
+      fields: Object.keys((descriptor.value ?? {}) as Record<string, unknown>),
+    }))
     // DSH 0.2 replaced the `settings.get(namespace)` lookup with schema-derived
     // descriptors, so the explicit locale preference arrives through the same
     // `describe()` projection the Settings UI reads.
@@ -127,6 +139,7 @@ export function apply(ctx: Context, config: Config): void {
     return {
       ...snapshot,
       enabledSessionIds: sessionSettings.enabledIds(),
+      opacity: config.opacity.get(),
     }
   }
 
@@ -248,6 +261,30 @@ export function apply(ctx: Context, config: Config): void {
     }
   }, 'dsh-traffic-light.persisted-session-adoption')
 
+  const diagnose = (): unknown => {
+    let clientEntries: unknown = 'unavailable'
+    try {
+      const registry = (ctx as unknown as {
+        clientModules?: { graph: () => { entries: readonly { id: string; url: string; immediately?: boolean }[] } }
+      }).clientModules
+      const entries = registry?.graph().entries
+      if (Array.isArray(entries)) {
+        clientEntries = entries
+          .filter(entry => entry.id.includes('traffic'))
+          .map(entry => ({ id: entry.id, url: entry.url, immediately: entry.immediately === true }))
+      }
+    } catch (error) {
+      clientEntries = `error: ${String(error)}`
+    }
+    let settings: unknown = 'unavailable'
+    try {
+      settings = describeSettings?.() ?? 'unavailable'
+    } catch (error) {
+      settings = `error: ${String(error)}`
+    }
+    return { opacity: config.opacity.get(), settings, clientEntries }
+  }
+
   ctx.effect(() => {
     const disposeRoutes = registerRoutes({
       basePath: config.basePath,
@@ -284,6 +321,7 @@ export function apply(ctx: Context, config: Config): void {
       },
       sse,
       report,
+      diagnose,
     })
     const disposeInjections = registerIndexInjections(ctx, config.basePath)
     return () => {

@@ -67,6 +67,7 @@ export function DesktopApp() {
       connected={message.connected}
       session={tower}
       state={state}
+      opacity={message.snapshot?.opacity ?? 1}
     />
   )
 }
@@ -75,10 +76,12 @@ function TrafficTower({
   connected,
   session,
   state,
+  opacity,
 }: {
   connected: boolean
   session: SessionView
   state: TrafficState
+  opacity: number
 }) {
   const titleRef = useRef<HTMLElement>(null)
   const [titleOverflows, setTitleOverflows] = useState(false)
@@ -113,6 +116,7 @@ function TrafficTower({
   return (
     <main
       className={`traffic-tower traffic-tower--${state}${connected ? '' : ' traffic-tower--offline'}`}
+      style={{ opacity }}
       title={`${session.name} · ${connected ? STATE_LABELS[state] : 'Harness offline'} · ${session.detail} · 右键选择关闭悬浮灯`}
     >
       <header className="tower-header">

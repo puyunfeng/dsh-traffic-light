@@ -73,6 +73,8 @@ export interface RouteOptions {
   sse: SseHub
   /** Optional page-side diagnostics sink used by `workspace-switch.js`. */
   report?: (event: string, detail?: unknown) => void
+  /** Optional read-only snapshot of the Host-side wiring for troubleshooting. */
+  diagnose?: () => unknown
 }
 
 export function registerRoutes(options: RouteOptions): () => void {
@@ -87,6 +89,7 @@ export function registerRoutes(options: RouteOptions): () => void {
     toggleSession,
     sse,
     report,
+    diagnose,
   } = options
   const disposers = [
     webServer.register({
@@ -108,6 +111,18 @@ export function registerRoutes(options: RouteOptions): () => void {
       handler: (req, res) => {
         if (req.method !== 'POST') return methodNotAllowed(res, 'POST')
         sendJson(res, 200, reset())
+      },
+    }),
+    webServer.register({
+      kind: 'exact',
+      path: `${basePath}/api/diagnose`,
+      handler: (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
+        try {
+          sendJson(res, 200, diagnose?.() ?? {})
+        } catch (error) {
+          sendJson(res, 500, { error: messageForError(error) })
+        }
       },
     }),
     webServer.register({

@@ -23,4 +23,6 @@ export interface DashboardSnapshot {
   enabledWorkspaceIds?: string[]
   enabledWorkspacePaths?: string[]
   enabledSessionIds?: string[]
+  /** Floating-window opacity configured on the plugin row (0.2–1). */
+  opacity?: number
 }
