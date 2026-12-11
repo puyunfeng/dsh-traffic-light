@@ -79,6 +79,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('window-all-closed', () => {
     if (quitting) return
     syncWindows(latestMessage.snapshot)
+    applyVisibility()
   })
 }
 
@@ -115,6 +116,7 @@ async function refreshState(): Promise<void> {
   }
 
   syncWindows(latestMessage.snapshot)
+  applyVisibility()
   for (const window of windows.values()) {
     if (!window.isDestroyed()) window.webContents.send('traffic-light:snapshot', latestMessage)
   }
@@ -141,6 +143,31 @@ function syncWindows(snapshot: DashboardSnapshot | null): void {
     const window = createTrafficWindow(target.id, target.name, index)
     windows.set(target.id, window)
   })
+}
+
+/**
+ * Show a tower only while its Session carries work: running, waiting for an
+ * answer, just completed, or failed. An idle Session keeps its hidden window so
+ * the next turn appears without a reload.
+ */
+function applyVisibility(): void {
+  for (const [id, window] of windows) {
+    if (window.isDestroyed()) continue
+    const visible = sessionState(id) !== 'idle'
+    if (visible) {
+      if (!window.isVisible()) window.showInactive()
+    } else if (window.isVisible()) {
+      window.hide()
+    }
+  }
+}
+
+/** Current traffic state of one tower target. */
+function sessionState(id: string): TrafficState {
+  const snapshot = latestMessage.snapshot
+  if (snapshot === null) return 'idle'
+  if (id === '__host__') return snapshot.aggregate
+  return snapshot.sessions.find(session => session.id === id)?.state ?? 'idle'
 }
 
 function visibleSessions(snapshot: DashboardSnapshot | null): SessionView[] {
@@ -185,7 +212,7 @@ function createTrafficWindow(sessionId: string, title: string, index: number): B
     query: { surface: 'desktop', session: sessionId },
   }).then(() => {
     window.webContents.send('traffic-light:snapshot', latestMessage)
-    window.showInactive()
+    applyVisibility()
   }).catch(error => {
     console.error('[dsh-traffic-light] renderer failed to load', error)
   })
