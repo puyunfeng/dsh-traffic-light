@@ -7,7 +7,7 @@ import { app, BrowserWindow, ipcMain, Menu, screen } from 'electron'
 import type { DashboardSnapshot, SessionView, TrafficState } from './contracts.js'
 
 const WINDOW_WIDTH = 126
-const WINDOW_HEIGHT = 352
+const WINDOW_HEIGHT = 170
 const WINDOW_GAP = 10
 const SCREEN_MARGIN = 18
 const STALE_AFTER_MS = 15_000

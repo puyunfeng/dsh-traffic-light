@@ -24,6 +24,15 @@ const STATE_LABELS: Record<TrafficState, string> = {
   idle: 'Idle',
 }
 
+/** One physical lamp: the five product states collapse onto three colours. */
+const STATE_COLOR: Record<TrafficState, 'red' | 'yellow' | 'green' | 'off'> = {
+  running: 'yellow',
+  attention: 'yellow',
+  completed: 'green',
+  failed: 'red',
+  idle: 'off',
+}
+
 const referenceSession: SessionView = {
   ...demoSnapshot.sessions[0]!,
   id: '__reference__',
@@ -115,9 +124,7 @@ function TrafficTower({
         </strong>
       </header>
       <div className="tower-lamps" role="img" aria-label={`${session.name}: ${STATE_LABELS[state]}`}>
-        <TowerLamp active={state === 'failed'} color="red" />
-        <TowerLamp active={state === 'running' || state === 'attention'} color="yellow" motion={state} />
-        <TowerLamp active={state === 'completed'} color="green" />
+        <TowerLamp color={STATE_COLOR[state]} active={state !== 'idle'} motion={state} />
       </div>
     </main>
   )
@@ -129,7 +136,7 @@ function TowerLamp({
   motion,
 }: {
   active: boolean
-  color: 'red' | 'yellow' | 'green'
+  color: 'red' | 'yellow' | 'green' | 'off'
   motion?: TrafficState
 }) {
   const motionClass = active && (motion === 'running' || motion === 'attention')
