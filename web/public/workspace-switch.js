@@ -4,21 +4,75 @@
   const SETTINGS_REFRESH_INTERVAL_MS = 1_000
 
   const script = document.currentScript
-  const basePath = script instanceof HTMLScriptElement
+  // The Desktop shell loads this file from its structured boot rows, which
+  // carry no data attribute; the script URL itself names the plugin prefix.
+  const basePath = (script instanceof HTMLScriptElement
     ? script.dataset.dshTrafficLightBase
-    : undefined
+    : undefined) ?? basePathFromScript(script)
   if (basePath === undefined) return
 
+  function basePathFromScript(element) {
+    if (!(element instanceof HTMLScriptElement)) return undefined
+    try {
+      const { pathname } = new URL(element.src)
+      const suffix = '/workspace-switch.js'
+      if (!pathname.endsWith(suffix)) return undefined
+      const base = pathname.slice(0, -suffix.length)
+      return base.length > 0 ? base : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   const sessionRowSelector = '[role="treeitem"][class*="_sessionRow"]'
-  const groupSectionSelector = '[class*="_groupSection"]'
   const state = {
     groups: [],
     flatSessions: [],
+    sessionsById: new Map(),
     busyIds: new Set(),
     activeMenuSessionId: undefined,
     locale: resolveLocale(),
     scheduled: false,
   }
+
+  const SESSION_ROW_KEY_PREFIX = 'session:'
+
+  const reportedAt = new Map()
+
+  /** Throttled page-side diagnostics; failures are ignored by design. */
+  function report(event, detail) {
+    const now = Date.now()
+    const key = `${event}:${JSON.stringify(detail ?? null)}`
+    if (now - (reportedAt.get(key) ?? 0) < 2_000) return
+    reportedAt.set(key, now)
+    try {
+      void fetch(`${basePath}/api/debug`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event, detail, href: location.href, base: basePath }),
+      }).catch(() => {})
+    } catch {
+      // Diagnostics never affect the UI.
+    }
+  }
+
+  window.addEventListener('error', event => {
+    report('window-error', {
+      message: event.message,
+      file: event.filename,
+      line: event.lineno,
+      column: event.colno,
+    })
+  })
+  window.addEventListener('unhandledrejection', event => {
+    report('unhandled-rejection', { reason: String(event.reason) })
+  })
+
+  report('boot', {
+    rows: document.querySelectorAll(sessionRowSelector).length,
+    currentScript: script instanceof HTMLScriptElement,
+  })
 
   function resolveLocale(preference) {
     if (preference === 'zh' || preference === 'en') return preference
@@ -63,50 +117,36 @@
     }
   }
 
-  function titleForProjectRow(row) {
-    const title = row.querySelector('[class*="_projectText"] [class*="_title"]')
-    return title instanceof HTMLElement ? title.innerText.trim() : ''
-  }
-
-  function groupQueues() {
-    const queues = new Map()
-    for (const group of state.groups) {
-      const queue = queues.get(group.title) ?? []
-      queue.push(group)
-      queues.set(group.title, queue)
-    }
-    return queues
-  }
-
   function syncRows() {
-    const searchInput = document.querySelector('input[placeholder*="搜索"]')
-    if (searchInput instanceof HTMLInputElement && searchInput.value.trim().length > 0) {
+    if (isSearchingSessions()) {
       removeAllButtons()
+      clearRowMarkers()
       return
     }
 
-    const queues = groupQueues()
-    const handledRows = new Set()
-    for (const section of document.querySelectorAll(groupSectionSelector)) {
-      if (!(section instanceof HTMLElement)) continue
-      const projectRow = section.querySelector('[role="treeitem"][class*="_projectRow"]')
-      const queue = projectRow instanceof HTMLElement ? queues.get(titleForProjectRow(projectRow)) : undefined
-      const group = queue?.shift()
-      const rows = section.querySelectorAll(sessionRowSelector)
-      rows.forEach((row, index) => {
-        if (!(row instanceof HTMLElement)) return
-        handledRows.add(row)
-        renderSessionRow(row, group?.sessions[index])
-      })
+    // DSH 0.2 stamps every Session row with `data-row-key="session:<id>"`.
+    // Reading the id from the row itself keeps the mapping exact even when the
+    // browser reorders, pins, or filters rows independently of the Host order.
+    for (const row of document.querySelectorAll(sessionRowSelector)) {
+      if (!(row instanceof HTMLElement)) continue
+      const sessionId = rowSessionId(row)
+      renderSessionRow(row, sessionId === undefined ? undefined : state.sessionsById.get(sessionId))
     }
+    clearRowMarkers()
+  }
 
-    // Flat mode has no group sections. It is a best-effort order match; the
-    // normal grouped browser remains the authoritative mapping for duplicates.
-    if (handledRows.size === 0) {
-      document.querySelectorAll(sessionRowSelector).forEach((row, index) => {
-        if (row instanceof HTMLElement) renderSessionRow(row, state.flatSessions[index])
-      })
-    }
+  function isSearchingSessions() {
+    const searchInput = document.querySelector(
+      'input[placeholder*="搜索"], input[placeholder*="Search"], input[placeholder*="search"]',
+    )
+    return searchInput instanceof HTMLInputElement && searchInput.value.trim().length > 0
+  }
+
+  function rowSessionId(row) {
+    const key = row.dataset.rowKey
+    if (typeof key !== 'string' || !key.startsWith(SESSION_ROW_KEY_PREFIX)) return undefined
+    const id = key.slice(SESSION_ROW_KEY_PREFIX.length)
+    return id.length > 0 ? id : undefined
   }
 
   function renderSessionRow(row, session) {
@@ -116,7 +156,19 @@
       delete row.dataset.dshTrafficSessionId
       return
     }
-    row.dataset.dshTrafficSessionId = session.id
+    if (row.dataset.dshTrafficSessionId !== session.id) {
+      row.dataset.dshTrafficSessionId = session.id
+    }
+  }
+
+  /** Drop the menu context of a row that no longer carries a traffic-light id. */
+  function clearRowMarkers() {
+    for (const row of document.querySelectorAll(sessionRowSelector)) {
+      if (!(row instanceof HTMLElement)) continue
+      if (row.dataset.dshTrafficSessionId !== undefined && state.sessionsById.get(row.dataset.dshTrafficSessionId) === undefined) {
+        delete row.dataset.dshTrafficSessionId
+      }
+    }
   }
 
   function removeAllButtons() {
@@ -127,12 +179,31 @@
     const sessionId = state.activeMenuSessionId
     if (sessionId === undefined) return
     const session = allSessions().find(item => item.id === sessionId)
-    if (session === undefined) return
+    if (session === undefined) {
+      report('menu-miss-session', { sessionId, known: state.sessionsById.size })
+      return
+    }
+    const menus = openSessionMenus()
+    if (menus.length === 0) {
+      report('menu-miss-menu', {
+        sessionId,
+        roleMenus: document.querySelectorAll('[role="menu"]').length,
+        classMenus: document.querySelectorAll('[class*="_menu"]').length,
+      })
+      return
+    }
 
+    const busy = state.busyIds.has(session.id)
+    const signature = `${session.id}:${String(session.enabled)}:${String(busy)}:${state.locale}`
     for (const menu of openSessionMenus()) {
       const existing = menu.querySelector('.dsh-traffic-menu-item')
+      if (existing instanceof HTMLElement && existing.dataset.dshTrafficSignature === signature) continue
       const item = existing instanceof HTMLElement ? existing : createMenuItem(menu)
       renderMenuItem(item, session)
+      // Re-rendering mutates the observed DOM; the signature stops that
+      // mutation from scheduling an endless sync/inject cycle.
+      item.dataset.dshTrafficSignature = signature
+      report('menu-injected', { sessionId: session.id })
     }
   }
 
@@ -182,10 +253,27 @@
       if (sessionId !== undefined) void toggleSession(sessionId, item)
     })
 
+    stripClonedDecorations(item)
     replaceTemplateIcon(item)
     setMenuLabel(item, '')
     menu.append(item)
     return item
+  }
+
+  /**
+   * A cloned official item carries decorations that belong to the action it
+   * was copied from: a keyboard shortcut, a checked mark, or aria metadata.
+   * Keeping them would label the traffic-light action with another action's
+   * shortcut, so drop them before the label is rewritten.
+   */
+  function stripClonedDecorations(item) {
+    for (const element of item.querySelectorAll('[class*="_shortcut"], [class*="_check"]')) {
+      element.remove()
+    }
+    for (const attribute of ['aria-keyshortcuts', 'aria-current', 'aria-haspopup', 'aria-disabled', 'disabled']) {
+      item.removeAttribute(attribute)
+    }
+    delete item.dataset.error
   }
 
   function replaceTemplateIcon(item) {
@@ -233,7 +321,7 @@
   function setMenuLabel(item, text) {
     const existing = item.querySelector('.dsh-traffic-menu-item__label')
     if (existing instanceof HTMLElement) {
-      existing.textContent = text
+      if (existing.textContent !== text) existing.textContent = text
       return
     }
     const candidates = [...item.querySelectorAll('*')]
@@ -324,6 +412,7 @@
   function applySnapshot(snapshot) {
     state.groups = Array.isArray(snapshot.groups) ? snapshot.groups : []
     state.flatSessions = Array.isArray(snapshot.flatSessions) ? snapshot.flatSessions : []
+    state.sessionsById = new Map(allSessions().map(session => [session.id, session]))
     state.locale = resolveLocale(snapshot.localePreference)
     syncRows()
     injectMenuItems()
@@ -337,7 +426,9 @@
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       applySnapshot(await response.json())
+      report('sessions-ok', { count: state.sessionsById.size })
     } catch (error) {
+      report('sessions-failed', { message: String(error) })
       console.warn('[dsh-traffic-light] Session settings unavailable', error)
     }
   }
@@ -358,7 +449,7 @@
     const target = event.target instanceof Element ? event.target : undefined
     const row = target?.closest(sessionRowSelector)
     if (row instanceof HTMLElement) {
-      const sessionId = row.dataset.dshTrafficSessionId
+      const sessionId = row.dataset.dshTrafficSessionId ?? rowSessionId(row)
       if (sessionId !== undefined) {
         state.activeMenuSessionId = sessionId
         window.setTimeout(injectMenuItems, 0)
@@ -376,6 +467,17 @@
     // menus in a portal, so the menu itself is not enough to identify which
     // row opened it; the row click is the authoritative Session context.
     state.activeMenuSessionId = undefined
+  }, true)
+  // Right-clicks and hover-action buttons also open the Session menu; a click
+  // alone misses them, so the row context is captured on pointerdown too.
+  document.addEventListener('pointerdown', event => {
+    const target = event.target instanceof Element ? event.target : undefined
+    const row = target?.closest(sessionRowSelector)
+    if (!(row instanceof HTMLElement)) return
+    const sessionId = row.dataset.dshTrafficSessionId ?? rowSessionId(row)
+    if (sessionId === undefined) return
+    state.activeMenuSessionId = sessionId
+    window.setTimeout(injectMenuItems, 0)
   }, true)
   window.addEventListener('focus', () => { void refresh() })
   document.addEventListener('visibilitychange', () => {

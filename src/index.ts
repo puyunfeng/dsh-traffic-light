@@ -1,10 +1,10 @@
 import { watch, type FSWatcher } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
-import { basename, dirname } from 'node:path'
+import { appendFile, mkdir } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session, SessionHeader } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SettingsNamespace } from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-loop'
@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import Schema from '@deepseek-ai/schemastery'
 import { DesktopProcessController } from './desktop-process.js'
-import { registerRoutes, SseHub } from './http.js'
+import { registerRoutes, SseHub, workspaceSwitchInjections } from './http.js'
 import type { SessionView } from './contracts.js'
 import { readDshLocalePreference, type DshLocale } from './locale.js'
 import type { SessionSwitchGroup } from './session-settings.js'
@@ -55,13 +55,21 @@ export function apply(ctx: Context, config: Config): void {
 
   let localePreference: DshLocale | undefined
   ctx.inject(['settings'], settingsCtx => {
+    // DSH 0.2 replaced the `settings.get(namespace)` lookup with schema-derived
+    // descriptors, so the explicit locale preference arrives through the same
+    // `describe()` projection the Settings UI reads.
     const refreshLocalePreference = () => {
-      localePreference = readDshLocalePreference(
-        settingsCtx.settings.get(dshLocaleSettingsNamespace),
-      )
+      try {
+        const descriptor = settingsCtx.settings
+          .describe()
+          .find(candidate => candidate.ns === dshLocaleSettingsNamespace)
+        localePreference = readDshLocalePreference(descriptor?.value)
+      } catch {
+        localePreference = undefined
+      }
     }
     refreshLocalePreference()
-    return settingsCtx.on('settings/updated', namespace => {
+    return settingsCtx.on('settings/document-updated', namespace => {
       if (namespace === dshLocaleSettingsNamespace) refreshLocalePreference()
     })
   })
@@ -75,6 +83,19 @@ export function apply(ctx: Context, config: Config): void {
     resolveStateFilePath(config.stateFile),
     error => { logger.warn('Failed to publish desktop state file', error) },
   )
+  // Page-side diagnostics for the DOM-injection adapter: the browser cannot
+  // reach the Host log, so the injected script POSTs what it observed and the
+  // Host appends it next to the state file. Bounded so a runaway page cannot
+  // grow it without limit.
+  const debugLogPath = join(dirname(stateFile.path), 'debug.log')
+  let debugBytes = 0
+  const report = (event: string, detail?: unknown): void => {
+    if (debugBytes > 1_000_000) return
+    const line = `${JSON.stringify({ at: Date.now(), event, detail })}\n`
+    debugBytes += line.length
+    void appendFile(debugLogPath, line, { mode: 0o600 }).catch(() => {})
+  }
+
   const sessionSettings = new SessionSettingsStore(
     resolveSessionSettingsFilePath(config.settingsFile),
     error => { logger.warn('Failed to load or save Session settings', error) },
@@ -179,9 +200,9 @@ export function apply(ctx: Context, config: Config): void {
     let active = true
 
     const adoptPersistedSessions = async (): Promise<void> => {
-      let snapshots
+      let snapshots: Awaited<ReturnType<typeof ctx.sessionPersistence.list>>
       try {
-        snapshots = await ctx.sessionPersistence.listSnapshots()
+        snapshots = await ctx.sessionPersistence.list()
       } catch (error) {
         logger.warn('Failed to list persisted sessions for traffic-light adoption', error)
         return
@@ -198,12 +219,23 @@ export function apply(ctx: Context, config: Config): void {
 
         const revision = JSON.stringify(snapshot.revision)
         if (persistedRevisions.get(id) === revision) continue
+        let handle: Awaited<ReturnType<typeof ctx.sessionPersistence.open>> | undefined
         try {
-          const inspection = await ctx.sessionPersistence.inspect(snapshot.header.id)
-          store.ingestSession(registrationForHeader(inspection.meta), inspection.events)
+          handle = await ctx.sessionPersistence.open(snapshot.header.id, 'read')
+          const { events } = await handle.read()
+          if (!active) return
+          store.ingestSession(registrationForHeader(snapshot.header), events)
           persistedRevisions.set(id, revision)
         } catch (error) {
-          logger.warn(`Failed to inspect persisted Session ${id}`, error)
+          logger.warn(`Failed to read persisted Session ${id}`, error)
+        } finally {
+          if (handle !== undefined) {
+            try {
+              await handle.close()
+            } catch (error) {
+              logger.warn(`Failed to close persisted Session ${id}`, error)
+            }
+          }
         }
       }
     }
@@ -216,41 +248,49 @@ export function apply(ctx: Context, config: Config): void {
     }
   }, 'dsh-traffic-light.persisted-session-adoption')
 
-  ctx.effect(() => registerRoutes({
-    basePath: config.basePath,
-    webRoot,
-    webServer: ctx.webServer,
-    snapshot: () => store.snapshot(),
-    reset: () => {
-      store.resetTerminalStates()
-      return store.snapshot()
-    },
-    sessions: async () => {
-      await migrateSessionSettings()
-      return sessionSettings.snapshot(buildSessionSwitchGroups(
-        officialWorkspaces(),
-        store.snapshot().sessions,
-        sessionSettings,
-      ))
-    },
-    localePreference: () => localePreference,
-    toggleSession: async (sessionId, enabled) => {
-      await migrateSessionSettings()
-      const sessions = store.snapshot().sessions
-      if (!sessions.some(session => session.id === sessionId)) {
-        throw new Error(`Unknown Session: ${sessionId}`)
-      }
-      await sessionSettings.setEnabled(sessionId, enabled)
-      await publishDesktop()
-      await syncDesktopProcess()
-      return sessionSettings.snapshot(buildSessionSwitchGroups(
-        officialWorkspaces(),
-        store.snapshot().sessions,
-        sessionSettings,
-      ))
-    },
-    sse,
-  }), 'dsh-traffic-light.routes')
+  ctx.effect(() => {
+    const disposeRoutes = registerRoutes({
+      basePath: config.basePath,
+      webRoot,
+      webServer: ctx.webServer,
+      snapshot: () => store.snapshot(),
+      reset: () => {
+        store.resetTerminalStates()
+        return store.snapshot()
+      },
+      sessions: async () => {
+        await migrateSessionSettings()
+        return sessionSettings.snapshot(buildSessionSwitchGroups(
+          officialWorkspaces(),
+          store.snapshot().sessions,
+          sessionSettings,
+        ))
+      },
+      localePreference: () => localePreference,
+      toggleSession: async (sessionId, enabled) => {
+        await migrateSessionSettings()
+        const sessions = store.snapshot().sessions
+        if (!sessions.some(session => session.id === sessionId)) {
+          throw new Error(`Unknown Session: ${sessionId}`)
+        }
+        await sessionSettings.setEnabled(sessionId, enabled)
+        await publishDesktop()
+        await syncDesktopProcess()
+        return sessionSettings.snapshot(buildSessionSwitchGroups(
+          officialWorkspaces(),
+          store.snapshot().sessions,
+          sessionSettings,
+        ))
+      },
+      sse,
+      report,
+    })
+    const disposeInjections = registerIndexInjections(ctx, config.basePath)
+    return () => {
+      disposeInjections()
+      disposeRoutes()
+    }
+  }, 'dsh-traffic-light.routes')
 
   ctx.effect(() => {
     const unsubscribe = store.subscribe(snapshot => {
@@ -289,7 +329,7 @@ export function apply(ctx: Context, config: Config): void {
   // the replay plus live callback idempotent.
   ctx.on('session/created', (session) => {
     persistedRevisions.delete(String(session.id))
-    store.ingestSession(registrationForSession(session), session.events)
+    store.ingestSession(registrationForSession(session), sessionLog(session))
   })
   ctx.on('session/event', (session, event) => {
     store.recordSessionEvent(String(session.id), event)
@@ -322,7 +362,7 @@ export function apply(ctx: Context, config: Config): void {
       ...registrationForSession(session),
       agentLive: agent !== undefined,
       driverStatus: agent?.status ?? 'idle',
-    }, session.events)
+    }, sessionLog(session))
   }
 }
 
@@ -415,6 +455,32 @@ function registrationForAgent(agent: Agent) {
     agentLive: true,
     driverStatus: agent.status,
   }
+}
+
+/**
+ * DSH 0.2 deprecates synchronous Session-log reads in favour of projections,
+ * but a traffic light must know the state of a Session that is already
+ * mid-turn or waiting on an approval. Until an official turn/approval
+ * projection exists, the canonical log compiled from the agent's point of
+ * view is the only complete source; the call stays behind this one adapter.
+ */
+function sessionLog(session: Session): readonly SessionEvent[] {
+  return session.snapshotEvents()
+}
+
+/**
+ * Contribute the page assets as structured index rows. DSH renders the same
+ * table for a served `index.html` and hands it to the Desktop shell's boot
+ * payload, so this reaches the Desktop app where a raw `tapIndex` transform
+ * would be dropped.
+ * @param ctx - plugin context owning the listener.
+ * @param basePath - plugin URL prefix.
+ * @returns disposer removing the listener.
+ */
+function registerIndexInjections(ctx: Context, basePath: string): () => void {
+  return ctx.on('webserver/index-inject', table => {
+    table.push(...workspaceSwitchInjections(basePath))
+  })
 }
 
 function assertBasePath(basePath: string): void {

@@ -1,7 +1,7 @@
 import { readFile, stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, resolve, sep } from 'node:path'
-import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
+import type { IndexInjection, WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type { DashboardSnapshot } from './contracts.js'
 import type { DshLocale } from './locale.js'
 import type { SessionSwitchSnapshot } from './session-settings.js'
@@ -71,6 +71,8 @@ export interface RouteOptions {
   localePreference: () => DshLocale | undefined
   toggleSession: (sessionId: string, enabled: boolean) => Promise<SessionSwitchSnapshot>
   sse: SseHub
+  /** Optional page-side diagnostics sink used by `workspace-switch.js`. */
+  report?: (event: string, detail?: unknown) => void
 }
 
 export function registerRoutes(options: RouteOptions): () => void {
@@ -84,9 +86,9 @@ export function registerRoutes(options: RouteOptions): () => void {
     localePreference,
     toggleSession,
     sse,
+    report,
   } = options
   const disposers = [
-    webServer.tapIndex(html => injectWorkspaceSwitch(html, basePath)),
     webServer.register({
       kind: 'exact',
       path: `${basePath}/api/state`,
@@ -106,6 +108,22 @@ export function registerRoutes(options: RouteOptions): () => void {
       handler: (req, res) => {
         if (req.method !== 'POST') return methodNotAllowed(res, 'POST')
         sendJson(res, 200, reset())
+      },
+    }),
+    webServer.register({
+      kind: 'exact',
+      path: `${basePath}/api/debug`,
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res, 'POST')
+        try {
+          const input = await readDebugInput(req)
+          report?.('page', input)
+          res.writeHead(204)
+          res.end()
+        } catch (error) {
+          const status = error instanceof RequestError ? error.status : 500
+          sendJson(res, status, { error: messageForError(error) })
+        }
       },
     }),
     webServer.register({
@@ -141,7 +159,7 @@ export function registerRoutes(options: RouteOptions): () => void {
     webServer.register({
       kind: 'prefix',
       path: basePath,
-      handler: (req, res) => serveStatic(req, res, basePath, webRoot),
+      handler: (req, res) => serveStatic(req, res, basePath, webRoot, report),
     }),
   ]
   return () => {
@@ -149,13 +167,27 @@ export function registerRoutes(options: RouteOptions): () => void {
   }
 }
 
-export function injectWorkspaceSwitch(html: string, basePath: string): string {
-  if (html.includes('data-dsh-traffic-light-base=')) return html
-  const tags = [
-    `<link rel="stylesheet" href="${basePath}/workspace-switch.css" data-dsh-traffic-light-base="${basePath}">`,
-    `<script defer src="${basePath}/workspace-switch.js" data-dsh-traffic-light-base="${basePath}"></script>`,
-  ].join('')
-  return html.includes('</head>') ? html.replace('</head>', `${tags}</head>`) : `${tags}${html}`
+/**
+ * Structured index rows for both renderers DSH 0.2 supports: the served
+ * `index.html` (browser) and the Desktop shell's boot payload, which ships the
+ * exact same table to the page interpreter. Raw `tapIndex` transforms never
+ * reach the Desktop shell, so the plugin must not rely on them.
+ * @param basePath - claimed absolute URL path of this plugin.
+ * @returns rows loading the same-origin stylesheet and script.
+ */
+export function workspaceSwitchInjections(basePath: string): IndexInjection[] {
+  return [
+    {
+      kind: 'html',
+      placement: 'head',
+      html: `<link rel="stylesheet" href="${basePath}/workspace-switch.css" data-dsh-traffic-light-base="${basePath}">`,
+    },
+    {
+      kind: 'script-src',
+      placement: 'head',
+      src: `${basePath}/workspace-switch.js`,
+    },
+  ]
 }
 
 async function serveStatic(
@@ -163,6 +195,7 @@ async function serveStatic(
   res: ServerResponse,
   basePath: string,
   webRoot: string,
+  report?: (event: string, detail?: unknown) => void,
 ): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     methodNotAllowed(res, 'GET, HEAD')
@@ -184,6 +217,14 @@ async function serveStatic(
     return
   }
   if (relativePath.length === 0) relativePath = 'index.html'
+
+  if (relativePath === 'workspace-switch.js' || relativePath === 'workspace-switch.css') {
+    report?.('static', {
+      path: relativePath,
+      userAgent: req.headers['user-agent'] ?? '',
+      referer: req.headers.referer ?? '',
+    })
+  }
 
   const root = resolve(webRoot)
   const filePath = resolve(root, relativePath)
@@ -284,9 +325,36 @@ function hasSameOrigin(req: IncomingMessage): boolean {
   const origin = req.headers.origin
   if (origin === undefined) return true
   try {
-    return new URL(origin).host === req.headers.host
+    const parsed = new URL(origin)
+    // The Desktop shell serves the page from `dsh-app://app` and forwards
+    // same-site requests to this server, so its origin never matches the
+    // forwarded Host header. Browsers set this origin themselves; a web page
+    // cannot forge it.
+    if (parsed.protocol === 'dsh-app:') return true
+    return parsed.host === req.headers.host
   } catch {
     return false
+  }
+}
+
+async function readDebugInput(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buffer.byteLength
+    if (size > 16_384) throw new RequestError(413, 'Request body is too large')
+    chunks.push(buffer)
+  }
+  try {
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new RequestError(400, 'Request body must be an object')
+    }
+    return parsed as Record<string, unknown>
+  } catch (error) {
+    if (error instanceof RequestError) throw error
+    throw new RequestError(400, 'Malformed JSON body')
   }
 }
 
