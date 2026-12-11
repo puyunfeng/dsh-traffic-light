@@ -1,16 +1,11 @@
 /**
  * Browser half of dsh-traffic-light: the floating light's transparency control.
  *
- * Two surfaces, mirroring how the local dsh-desensitize plugin exposes its
- * logging switch:
- *  - `plugins.row.config`, keyed `<package>#<row id>`, is the Configure page of
- *    this bundle's row in the Plugins panel. The page hands the entry its
- *    settings form (`{ state, mutate }`).
- *  - `plugins.detail.section` renders the same control at the bottom of the
- *    bundle's detail page. It reads the shared settings mirror through
- *    `ctx.configForms`, so it does not depend on the row page at all.
- *
- * The Host field is volatile, so a saved value applies without a plugin reload.
+ * One surface, following the local dsh-desensitize pattern: `plugins.row.config`
+ * keyed `<package>#<row id>` is the Configure page opened from the bundle row's
+ * title in the Plugins panel. The page hands the entry its settings form
+ * (`{ state, mutate }`), and the Host field is volatile, so a saved value
+ * applies without a plugin reload.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-traffic-light',
@@ -34,9 +29,7 @@ window.__ModuleLoader__.load({
     report('factory')
 
     const LOCALE_NS = 'settings.trafficLight'
-    const CONFIG_NS = 'dsh-traffic-light'
     const ROW_KEY = 'dsh-traffic-light#dsh-traffic-light'
-    const PACKAGE_NAME = 'dsh-traffic-light'
     const MIN_OPACITY = 0.2
     const MAX_OPACITY = 1
 
@@ -187,45 +180,8 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** Detail-page section: reads the shared settings mirror itself. */
-    function DetailSection(props) {
-      const subject = props.subject
-      const match = subject !== null && typeof subject === 'object'
-        && (subject.kind === 'bundle' || subject.kind === 'row')
-        && subject.pkg !== null && typeof subject.pkg === 'object'
-        && subject.pkg.name === PACKAGE_NAME
-      report('section-render', { kind: subject && subject.kind, match })
-
-      const t = props.t
-      const form = props.form
-      const subscribe = React.useCallback(
-        listener => (form === undefined ? () => {} : form.subscribe(listener)),
-        [form],
-      )
-      const getSnapshot = React.useCallback(
-        () => (form === undefined ? { status: 'unavailable' } : form.getSnapshot()),
-        [form],
-      )
-      const state = React.useSyncExternalStore(subscribe, getSnapshot)
-
-      if (!match) return null
-      if (form === undefined || state.status === 'loading') return h('p', { style: styles.note }, t('loading'))
-      if (state.status === 'unavailable') return h('p', { style: styles.note }, t('unavailable'))
-
-      return h('section', { style: styles.page, 'data-dsh-traffic-light-section': '' },
-        h('h3', { style: styles.title }, t('title')),
-        h(OpacityEditor, {
-          t,
-          value: fromValue(state.value),
-          writable: state.writable,
-          revision: state.revision,
-          onSave: value => form.mutate([{ op: 'set', path: ['opacity'], value }]),
-        }),
-      )
-    }
-
     return {
-      inject: ['slots', 'locale', 'configForms'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
         report('apply')
         try {
@@ -238,18 +194,6 @@ window.__ModuleLoader__.load({
               key: ROW_KEY,
               locale: LOCALE_NS,
             }, RowConfig)
-          })
-
-          ctx.slots.inject('plugins.detail.section', () => {
-            report('detail-slot-ready')
-            const form = ctx.configForms.get(CONFIG_NS)
-            return ctx.slots.register({
-              name: 'plugins.detail.section',
-              id: 'dsh-traffic-light/opacity',
-              order: 20,
-              locale: LOCALE_NS,
-              inject: () => ({ form }),
-            }, DetailSection)
           })
         } catch (error) {
           report('register-failed', String(error))
