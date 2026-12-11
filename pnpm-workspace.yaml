@@ -1,0 +1,5 @@
+# pnpm 11 blocks dependency build scripts unless they are approved here.
+# Vite needs esbuild's platform binary; keeping the allowlist in the repo
+# makes a fresh clone installable and buildable.
+allowBuilds:
+  esbuild: true

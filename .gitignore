@@ -2,7 +2,6 @@ node_modules/
 dist/
 local/
 /.idea/
-/pnpm-workspace.yaml
 /traffic-light.cordis.yml
 .DS_Store
 coverage/
